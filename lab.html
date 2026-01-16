@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>TACTICAL KEY PROVISIONING TERMINAL</title>
+
+<style>
+body {
+  background:#0b0f0b;
+  color:#cfd8cf;
+  font-family: "Courier New", monospace;
+  padding:20px;
+}
+
+h1,h2 {
+  color:#7cff7c;
+  border-bottom:1px solid #2f5f2f;
+  padding-bottom:6px;
+}
+
+label {
+  display:block;
+  margin-top:12px;
+  color:#9fd89f;
+}
+
+input, textarea, select, button {
+  width:100%;
+  background:#111;
+  color:#cfd8cf;
+  border:1px solid #2f5f2f;
+  padding:8px;
+  margin-top:4px;
+  font-family: inherit;
+}
+
+button {
+  background:#163016;
+  color:#7cff7c;
+  font-weight:bold;
+  cursor:pointer;
+}
+
+button:hover {
+  background:#1f4a1f;
+}
+
+.debug {
+  background:#080c08;
+  border:1px dashed #355f35;
+  padding:10px;
+  margin-top:10px;
+  display:none;
+}
+
+.warning {
+  color:#ffb;
+  font-size:12px;
+}
+</style>
+</head>
+
+<body>
+
+<h1>TACTICAL KEY PROVISIONING TERMINAL</h1>
+<h2>LAB / SIMULATION USE ONLY</h2>
+
+<label>MASTER SEED (CLASSIFIED)</label>
+<input id="seed" placeholder="ENTER MASTER SEED"/>
+
+<label>EPOCH (YYYY-MM)</label>
+<input id="epoch" value="2026-01"/>
+
+<label>CHANNEL / NET ID</label>
+<input id="channel" value="NET-ALPHA"/>
+
+<label>RADIO TPM PUBLIC KEY (PEM)</label>
+<textarea id="pubkey" rows="6"></textarea>
+
+<label>OPERATION METADATA (JSON)</label>
+<textarea id="meta" rows="4">
+{
+  "net_type": "FH-VOICE-DATA",
+  "classification": "LAB",
+  "valid_from": "2026-01-01",
+  "valid_to": "2026-02-01"
+}
+</textarea>
+
+<button onclick="run()">GENERATE PROVISIONING PAYLOAD</button>
+
+<label>USB PAYLOAD (LOAD INTO RADIO)</label>
+<textarea id="out" rows="14"></textarea>
+
+<label>DEBUG VIEW (LAB ONLY)</label>
+<select onchange="toggleDebug(this.value)">
+  <option value="">-- SELECT KEY --</option>
+  <option value="KEK">KEK (Key Encryption Key)</option>
+  <option value="TEK">TEK (Transport / Session)</option>
+  <option value="DEK">DEK (Air Data / Voice)</option>
+  <option value="FH">Frequency Hop Key</option>
+</select>
+
+<div id="debug" class="debug"></div>
+
+<p class="warning">
+WARNING: DEBUG DISPLAY EXPOSES RAW KEY MATERIAL.  
+DO NOT USE IN OPERATIONAL SYSTEMS.
+</p>
+
+<script>
+const enc = new TextEncoder();
+const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+const unpem = pem =>
+  atob(pem.replace(/-----(BEGIN|END)[\s\S]+?-----/g,'').replace(/\s+/g,''));
+
+let DEBUG_KEYS = {};
+
+async function hkdf(seedBytes, info, length) {
+  const key = await crypto.subtle.importKey(
+    "raw", seedBytes, "HKDF", false, ["deriveBits"]
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name:"HKDF", hash:"SHA-256", salt:new Uint8Array([]), info:enc.encode(info) },
+    key,
+    length * 8
+  );
+  return new Uint8Array(bits);
+}
+
+async function importRSAPub(pem) {
+  return crypto.subtle.importKey(
+    "spki",
+    Uint8Array.from(unpem(pem), c => c.charCodeAt(0)),
+    { name:"RSA-OAEP", hash:"SHA-256" },
+    false,
+    ["encrypt"]
+  );
+}
+
+async function run() {
+  const seed = document.getElementById("seed").value;
+  const epoch = document.getElementById("epoch").value;
+  const channel = document.getElementById("channel").value;
+  const pubkey = document.getElementById("pubkey").value;
+  const meta = JSON.parse(document.getElementById("meta").value);
+
+  if (!seed || !pubkey) {
+    alert("MISSING REQUIRED INPUT");
+    return;
+  }
+
+  const seedBytes = enc.encode(seed);
+
+  // ---- KEY DERIVATION ----
+  const KEK = await hkdf(seedBytes, `KEK|${epoch}`, 32);
+  const TEK = await hkdf(seedBytes, `TEK|${epoch}|${channel}`, 32);
+  const DEK = await hkdf(seedBytes, `DEK|${epoch}|${channel}`, 32);
+  const FH  = await hkdf(seedBytes, `FH|${epoch}|${channel}`, 64);
+
+  DEBUG_KEYS = {
+    KEK: b64(KEK),
+    TEK: b64(TEK),
+    DEK: b64(DEK),
+    FH:  b64(FH)
+  };
+
+  // ---- WRAP KEK WITH RADIO TPM ----
+  const pub = await importRSAPub(pubkey);
+  const wrappedKEK = await crypto.subtle.encrypt(
+    { name:"RSA-OAEP" },
+    pub,
+    KEK
+  );
+
+  // ---- ENCRYPT PAYLOAD WITH KEK ----
+  const kekAES = await crypto.subtle.importKey(
+    "raw", KEK, { name:"AES-GCM" }, false, ["encrypt"]
+  );
+
+  const payload = {
+    epoch,
+    channel,
+    tek: b64(TEK),
+    dek: b64(DEK),           // used for air data / voice
+    freq_hop_key: b64(FH),
+    metadata: meta
+  };
+
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = await crypto.subtle.encrypt(
+    { name:"AES-GCM", iv },
+    kekAES,
+    enc.encode(JSON.stringify(payload))
+  );
+
+  const usb = {
+    wrapped_kek: b64(wrappedKEK),
+    encrypted_payload: b64(encrypted),
+    payload_iv: b64(iv),
+    kdf: "HKDF-SHA256",
+    usage: {
+      kek: "key_wrap",
+      tek: "session_control",
+      dek: "air_data_voice",
+      fh: "frequency_hopping"
+    }
+  };
+
+  document.getElementById("out").value =
+    JSON.stringify(usb, null, 2);
+}
+
+function toggleDebug(which) {
+  const d = document.getElementById("debug");
+  if (!which || !DEBUG_KEYS[which]) {
+    d.style.display = "none";
+    return;
+  }
+  d.style.display = "block";
+  d.textContent = `${which}:\n\n${DEBUG_KEYS[which]}`;
+}
+</script>
+
+</body>
+</html>

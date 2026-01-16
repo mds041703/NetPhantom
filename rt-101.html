@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>RT-101 radio Simulator</title>
+<style>
+body {
+  background:#0b0b0b;
+  color:#9f9;
+  font-family: monospace;
+  display:flex;
+  justify-content:center;
+  padding:20px;
+}
+#radio {
+  width:460px;
+  background:#1a1a1a;
+  border:4px solid #333;
+  border-radius:10px;
+  padding:15px;
+}
+#lcd {
+  background:#021;
+  color:#7CFF7C;
+  padding:10px;
+  border:2px inset #040;
+  height:120px;
+  margin-bottom:10px;
+}
+.row { display:flex; justify-content:space-between; }
+.controls {
+  display:grid;
+  grid-template-columns:repeat(3,1fr);
+  gap:6px;
+  margin-bottom:6px;
+}
+button, select {
+  background:#222;
+  color:#ddd;
+  border:1px solid #555;
+  padding:10px;
+  font-weight:bold;
+}
+#ptt, #sendData {
+  background:#500;
+  color:#fff;
+  grid-column: span 3;
+}
+#ptt:active, #sendData:active { background:#a00; }
+.panel {
+  border:1px solid #333;
+  margin-top:10px;
+}
+.panel summary {
+  cursor:pointer;
+  padding:6px;
+  background:#111;
+}
+textarea, input {
+  width:100%;
+  background:#111;
+  color:#9f9;
+  border:1px solid #333;
+  font-family:monospace;
+  margin-bottom:6px;
+}
+.dataTerminal {
+  background:#111;
+  border:2px inset #040;
+  padding:6px;
+  height:120px;
+  overflow-y:auto;
+  font-size:12px;
+}
+.adminPanel {
+  display:none;
+  margin-top:10px;
+  border:2px solid #555;
+  padding:6px;
+}
+.missionFields { display:none; }
+#missionPopup {
+  position:fixed;
+  top:50%; left:50%;
+  transform:translate(-50%,-50%);
+  background:#111;
+  color:#7CFF7C;
+  border:2px solid #0f0;
+  padding:15px;
+  display:none;
+  z-index:1000;
+}
+#missionPopup button { margin:6px; }
+</style>
+</head>
+<body>
+<div id="radio">
+
+  <div id="lcd">
+    <div class="row"><span>NET:</span><span id="net">—</span></div>
+    <div class="row"><span>CH:</span><span id="chan">—</span></div>
+    <div class="row"><span>MODE:</span><span id="mode">VOICE</span></div>
+    <div class="row"><span>PTT/SEND:</span><span id="pttState">IDLE</span></div>
+  </div>
+
+  <div class="controls">
+    <select id="channelSel" onchange="switchChannel()">
+      <option>CHAN 1</option>
+      <option>CHAN 2</option>
+      <option>CHAN 3</option>
+      <option>CHAN 4</option>
+      <option>CHAN 5</option>
+    </select>
+    <select id="modeSelect" onchange="updateMode()">
+      <option value="voice">VOICE</option>
+      <option value="data">DATA</option>
+    </select>
+  </div>
+
+  <button id="ptt" onclick="startVoicePTT()">PTT (Voice)</button>
+  <button id="sendData" onclick="sendDataMsg()">SEND DATA</button>
+
+  <div id="dataControls">
+    <label>Radio ID:</label>
+    <input id="radioId" value="Alpha-1"/>
+    <label>Target Radio:</label>
+    <input id="targetRadio" value="Bravo-1"/>
+    <label>DATA TYPE:</label>
+    <select id="dataType" onchange="updateDataType()">
+      <option value="mission">Mission Data</option>
+      <option value="free">Free Text</option>
+    </select>
+
+    <div id="missionFields" class="missionFields">
+      <label>Mission ID:</label><input id="missionId" placeholder="M1"/>
+      <label>Northing:</label><input id="northing" type="number"/>
+      <label>Easting:</label><input id="easting" type="number"/>
+      <label>Rounds:</label><input id="rounds" type="number"/>
+      <label>Round Type:</label><input id="roundType" placeholder="Type"/>
+    </div>
+
+    <textarea id="dataPayload" placeholder="Enter free text"></textarea>
+    <div class="dataTerminal" id="dataTerminal"></div>
+  </div>
+
+  <div class="panel">
+    <summary onclick="toggleAdmin()">ADMIN / DEBUG</summary>
+    <div class="adminPanel" id="adminPanel">
+      <button onclick="generateKey()">NEW PEM</button>
+      <button onclick="loadUSB()">LOAD USB JSON</button>
+      <label>Radio TPM Public Key (PEM)</label>
+      <textarea id="pubkey" rows="4" readonly></textarea>
+      <label>USB JSON</label>
+      <textarea id="usbText" rows="6"></textarea>
+      <div>RX Window:</div>
+      <div id="rxwindow"></div>
+    </div>
+  </div>
+
+  <audio id="rxaudio" autoplay></audio>
+</div>
+
+<div id="missionPopup">
+  <div id="missionText"></div>
+  <button onclick="respondMission(true)">ACCEPT</button>
+  <button onclick="respondMission(false)">DENY</button>
+</div>
+
+<script>
+const enc=new TextEncoder(), dec=new TextDecoder();
+const b64=b=>btoa(String.fromCharCode(...new Uint8Array(b)));
+const b64d=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+let ws, txActive=false, txBuffer, txOffset=0, freqHopKey, dekKey, singleChan=false, mediaStream=null;
+let perChannelKeys={};
+let currentRadioId=document.getElementById("radioId").value;
+const sliceMs=200;
+let missionObj=null;
+
+// --- WS ---
+ws=new WebSocket("ws://localhost:8080");
+ws.onmessage=async e=>{
+  const msg=JSON.parse(e.data);
+  const nowSlice=Math.floor(Date.now()/sliceMs);
+
+  // VOICE: always receive regardless of radio ID
+  if(msg.type==="audio" && dekKey){
+    const iv=new Uint8Array(12); new DataView(iv.buffer).setUint32(8,msg.slice);
+    const p=await crypto.subtle.decrypt({name:"AES-GCM",iv},dekKey,b64d(msg.chunk));
+    rxaudio.src="data:audio/mp3;base64,"+b64(p);
+  }
+
+  // DATA: only for current radio ID
+  if(msg.type==="data" && msg.to===currentRadioId && dekKey){
+    const iv=new Uint8Array(12); new DataView(iv.buffer).setUint32(8,msg.slice);
+    const p=await crypto.subtle.decrypt({name:"AES-GCM",iv},dekKey,b64d(msg.chunk));
+    const obj=JSON.parse(dec.decode(p));
+
+    if(obj.type==="free"){
+      document.getElementById("dataTerminal").textContent+=`${obj.from} - ${obj.text}\n`;
+      document.getElementById("rxwindow").textContent+=`${obj.from} - ${obj.text}\n`;
+    }
+    else if(obj.type==="mission"){
+      missionObj=obj;
+      showMissionPopup(obj);
+    }
+  }
+};
+
+// --- ADMIN / CRYPTO ---
+async function generateKey(){
+  const key=await crypto.subtle.generateKey({name:"RSA-OAEP",modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:"SHA-256"},true,["encrypt","decrypt"]);
+  const spki=await crypto.subtle.exportKey("spki",key.publicKey);
+  document.getElementById("pubkey").value=b64(spki);
+  const ch=document.getElementById("channelSel").value;
+  perChannelKeys[ch]={pem:key, fh:true};
+  freqHopKey=null; dekKey=null;
+}
+
+async function loadUSB(){
+  const txt=document.getElementById("usbText").value;
+  if(!txt){ alert("Paste USB JSON"); return; }
+  const usb=JSON.parse(txt);
+  const ch=document.getElementById("channelSel").value;
+  const keyObj=perChannelKeys[ch]?.pem;
+  if(!keyObj){ alert("No PEM for this channel"); return; }
+
+  const kekRaw=await crypto.subtle.decrypt({name:"RSA-OAEP"},keyObj.privateKey,b64d(usb.wrapped_kek));
+  const kek=await crypto.subtle.importKey("raw",kekRaw,{name:"AES-GCM"},false,["decrypt"]);
+  const payload=await crypto.subtle.decrypt({name:"AES-GCM",iv:b64d(usb.payload_iv)},kek,b64d(usb.encrypted_payload));
+  const d=JSON.parse(dec.decode(payload));
+freqHopKey = b64d(d.freq_hop_key);          // <-- actually assign the key
+dekKey = await crypto.subtle.importKey("raw", b64d(d.dek), {name:"AES-GCM"}, false, ["encrypt","decrypt"]);
+perChannelKeys[ch].fh = true;
+singleChan = false;                         // <-- force hopping mode
+document.getElementById("net").textContent = d.channel;
+document.getElementById("chan").textContent = ch;
+
+
+}
+
+// --- MODE / CHANNEL ---
+function updateMode(){
+  const m=document.getElementById("modeSelect").value;
+  document.getElementById("mode").textContent=m.toUpperCase();
+  document.getElementById("ptt").style.display=(m==="voice")?"block":"none";
+  document.getElementById("sendData").style.display=(m==="data")?"block":"none";
+  document.getElementById("dataControls").style.display=(m==="data")?"block":"none";
+}
+
+function switchChannel(){
+  const ch=document.getElementById("channelSel").value;
+  document.getElementById("chan").textContent=ch;
+if(perChannelKeys[ch] && perChannelKeys[ch].fh){
+    freqHopKey = perChannelKeys[ch].freqHopKey || freqHopKey;  // use stored key
+    dekKey = perChannelKeys[ch].dekKey || dekKey;
+    singleChan = false;
+} else {
+    freqHopKey = null;
+    dekKey = null;
+    singleChan = true;
+}
+
+  updateMode(); updateDataType();
+}
+
+// --- DATA TYPE ---
+function updateDataType(){
+  const type=document.getElementById("dataType").value;
+  const mission=document.getElementById("missionFields");
+  const free=document.getElementById("dataPayload");
+  if(type==="mission"){ mission.style.display="block"; free.style.display="none"; }
+  else{ mission.style.display="none"; free.style.display="block"; }
+}
+
+// --- VOICE TX ---
+async function startVoicePTT(){
+  if(!navigator.mediaDevices) return alert("No mic");
+  if(!mediaStream) mediaStream=await navigator.mediaDevices.getUserMedia({audio:true});
+
+  const mediaRecorder=new MediaRecorder(mediaStream);
+  mediaRecorder.ondataavailable=async e=>{
+    if(e.data.size===0) return;
+    txBuffer=await e.data.arrayBuffer();
+    txOffset=0; txActive=true; pttState.textContent="TRANSMITTING";
+    startVoiceTransmit();
+  };
+  mediaRecorder.start();
+  setTimeout(()=>mediaRecorder.stop(),5000);
+}
+
+async function startVoiceTransmit(){
+  const timer=setInterval(async()=>{
+    if(!txActive || txOffset>=txBuffer.byteLength){ stopVoiceTransmit(); clearInterval(timer); return; }
+    const slice=txBuffer.slice(txOffset,txOffset+4000);
+    txOffset+=4000;
+    const s=Math.floor(Date.now()/sliceMs);
+    const iv=new Uint8Array(12); new DataView(iv.buffer).setUint32(8,s);
+    const encChunk=dekKey?await crypto.subtle.encrypt({name:"AES-GCM",iv},dekKey,slice):slice;
+    const freq=singleChan?30.0:computeFreq(freqHopKey,s);
+    ws.send(JSON.stringify({type:"audio",freq,slice:s,chunk:b64(encChunk)}));
+  },sliceMs);
+}
+function stopVoiceTransmit(){ txActive=false; pttState.textContent="IDLE"; }
+
+// --- DATA TX ---
+async function sendDataMsg(){
+  const radioId=document.getElementById("radioId").value;
+  const target=document.getElementById("targetRadio").value;
+  let payload;
+  if(document.getElementById("dataType").value==="mission"){
+    payload=JSON.stringify({
+      from:radioId,to:target,type:"mission",
+      missionId:document.getElementById("missionId").value,
+      northing:document.getElementById("northing").value,
+      easting:document.getElementById("easting").value,
+      rounds:document.getElementById("rounds").value,
+      roundType:document.getElementById("roundType").value
+    });
+  } else{
+    const text=document.getElementById("dataPayload").value;
+    payload=JSON.stringify({from:radioId,to:target,type:"free",text:text});
+    document.getElementById("dataPayload").value=""; // clear input
+    document.getElementById("dataTerminal").textContent+=`${radioId} - ${text}\n`;
+  }
+  const iv=new Uint8Array(12); new DataView(iv.buffer).setUint32(8,Math.floor(Date.now()/sliceMs));
+  const encChunk=dekKey?await crypto.subtle.encrypt({name:"AES-GCM",iv},dekKey,enc.encode(payload)):enc.encode(payload);
+  const freq=singleChan?30.0:computeFreq(freqHopKey,sliceNow());
+  ws.send(JSON.stringify({type:"data",freq,slice:sliceNow(),chunk:b64(encChunk),to:target}));
+}
+
+// --- MISSION POPUP ---
+function showMissionPopup(obj){
+  document.getElementById("missionText").textContent=
+    `Mission ID: ${obj.missionId}\nFrom: ${obj.from}\nNorthing: ${obj.northing}\nEasting: ${obj.easting}\nRounds: ${obj.rounds}\nRound Type: ${obj.roundType}`;
+  document.getElementById("missionPopup").style.display="block";
+}
+async function respondMission(accepted){
+  if(!missionObj) return;
+  const radioId=document.getElementById("radioId").value;
+  const respText=`${radioId} - ${accepted?"ACCEPTED":"DENIED"} Mission ${missionObj.missionId}`;
+  const payload=JSON.stringify({from:radioId,to:missionObj.from,type:"free",text:respText});
+  const iv=new Uint8Array(12); new DataView(iv.buffer).setUint32(8,Math.floor(Date.now()/sliceMs));
+  const encChunk=dekKey?await crypto.subtle.encrypt({name:"AES-GCM",iv},dekKey,enc.encode(payload)):enc.encode(payload);
+  ws.send(JSON.stringify({type:"data",freq:singleChan?30.0:computeFreq(freqHopKey,sliceNow()),slice:sliceNow(),chunk:b64(encChunk),to:missionObj.from}));
+  document.getElementById("missionPopup").style.display="none";
+  missionObj=null;
+}
+
+// --- UTILS ---
+function computeFreq(key,slice){if(!key) return 30.0; let acc=slice; for(const b of key) acc^=b; return +(30+(acc%400)*0.001).toFixed(3);}
+function sliceNow(){return Math.floor(Date.now()/sliceMs);}
+function toggleAdmin(){ const p=document.getElementById("adminPanel"); p.style.display=(p.style.display==="block")?"none":"block"; }
+
+document.getElementById("radioId").addEventListener("change",()=>{currentRadioId=document.getElementById("radioId").value;});
+
+updateMode(); switchChannel(); updateDataType();
+</script>
+</body>
+</html>
