@@ -20,6 +20,7 @@ This is **lab/simulation only**. Do not use in operational networks.
 
 ## Requirements
 - Node.js (v18+ recommended)
+- Unziped "node_modules.zip"
 - Web browser (Chrome/Edge/Firefox)
 - Local network access (localhost WebSocket)
 
